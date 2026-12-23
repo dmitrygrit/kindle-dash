@@ -1,0 +1,13 @@
+{
+  "location_name": "New York",
+  "latitude": 40.7128,
+  "longitude": -74.006,
+  "timezone": "America/New_York",
+  "units": "fahrenheit",
+  "screen_width": 1072,
+  "screen_height": 1448,
+  "landscape": true,
+  "rotate_degrees": 90,
+  "nws_alerts": true,
+  "show_updated_time": true
+}
