@@ -10,6 +10,7 @@ Usage:
     python3 render.py                    # uses config.json next to this file
     python3 render.py --sample           # offline sample data (no network)
     python3 render.py --out dash.png --config my.json
+    python3 render.py --view morning     # force one screen, whatever the time
 
 Requires: Pillow  (pip install pillow)
 """
@@ -46,6 +47,16 @@ DEFAULT_CONFIG = {
     "rotate_degrees": 90,           # try 270 if it shows upside down
     "nws_alerts": True,             # US only; set False elsewhere
     "show_updated_time": True,
+    # "Before you leave" screen (morning.py), shown Monday to Friday from
+    # start_hour up to end_hour. The rest of the time shows the weather.
+    "morning_view": {
+        "enabled": True,
+        "start_hour": 6,
+        "end_hour": 10,
+        "subway_lines": ["1", "2", "3", "B"],
+        "bus_route": "M11",
+        "bus_stop_id": "404320",    # 6-digit code on the bus stop sign
+    },
 }
 
 # --------------------------------------------------------------------------
@@ -70,7 +81,7 @@ def fetch_weather(cfg):
                    "wind_speed_10m,wind_direction_10m,weather_code,is_day",
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
                  "precipitation_probability_max",
-        "hourly": "precipitation_probability,precipitation,weather_code",
+        "hourly": "precipitation_probability,precipitation,weather_code,apparent_temperature",
         "temperature_unit": unit,
         "precipitation_unit": "inch" if unit == "fahrenheit" else "mm",
         "wind_speed_unit": "mph" if unit == "fahrenheit" else "kmh",
@@ -99,6 +110,10 @@ def fetch_weather(cfg):
         "is_day": bool(c.get("is_day", 1)),
         "days": days,
         "hours": parse_hours(d.get("hourly") or {}),
+        "feels_hours": [(dt.datetime.fromisoformat(t), f) for t, f in zip(
+            (d.get("hourly") or {}).get("time", []),
+            (d.get("hourly") or {}).get("apparent_temperature", [])) if f is not None],
+        "fahrenheit": unit == "fahrenheit",
     }
 
 
@@ -476,20 +491,35 @@ def main():
     ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
     ap.add_argument("--out", default=os.path.join(HERE, "dashboard.png"))
     ap.add_argument("--sample", action="store_true", help="offline sample data")
+    ap.add_argument("--view", choices=["auto", "weather", "morning"], default="auto")
+    ap.add_argument("--now", help="pretend it is this local time, e.g. 2026-12-28T07:42")
     a = ap.parse_args()
 
     cfg = dict(DEFAULT_CONFIG)
     if os.path.exists(a.config):
         with open(a.config) as fh:
-            cfg.update(json.load(fh))
-    now = dt.datetime.now(ZoneInfo(cfg["timezone"]))
+            user = json.load(fh)
+        user["morning_view"] = {**cfg["morning_view"], **user.get("morning_view", {})}
+        cfg.update(user)
+    zone = ZoneInfo(cfg["timezone"])
+    now = dt.datetime.fromisoformat(a.now).replace(tzinfo=zone) if a.now else dt.datetime.now(zone)
 
     if a.sample:
         wx, alert = sample_data(now)
     else:
         wx, alert = fetch_weather(cfg), fetch_alert(cfg)
 
-    img = render(cfg, wx, alert, now)
+    img = None
+    if a.view != "weather":
+        try:                 # a problem here must never stop the weather screen
+            import morning
+            if a.view == "morning" or morning.is_morning(cfg, now):
+                extras = morning.sample_extras(cfg) if a.sample else morning.gather(cfg, now)
+                img = morning.render_morning(cfg, wx, alert, extras, now)
+        except Exception as e:
+            print("morning screen failed, showing weather:", repr(e), file=sys.stderr)
+    if img is None:
+        img = render(cfg, wx, alert, now)
     tmp = a.out + ".tmp.png"
     img.save(tmp, optimize=True)
     os.replace(tmp, a.out)   # atomic, so the Kindle never fetches a half-written file

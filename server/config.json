@@ -9,5 +9,18 @@
   "landscape": true,
   "rotate_degrees": 90,
   "nws_alerts": true,
-  "show_updated_time": true
+  "show_updated_time": true,
+  "morning_view": {
+    "enabled": true,
+    "start_hour": 6,
+    "end_hour": 10,
+    "subway_lines": [
+      "1",
+      "2",
+      "3",
+      "B"
+    ],
+    "bus_route": "M11",
+    "bus_stop_id": "404320"
+  }
 }
