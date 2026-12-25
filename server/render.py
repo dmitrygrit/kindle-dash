@@ -70,7 +70,9 @@ def fetch_weather(cfg):
                    "wind_speed_10m,wind_direction_10m,weather_code,is_day",
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
                  "precipitation_probability_max",
+        "hourly": "precipitation_probability,precipitation,weather_code",
         "temperature_unit": unit,
+        "precipitation_unit": "inch" if unit == "fahrenheit" else "mm",
         "wind_speed_unit": "mph" if unit == "fahrenheit" else "kmh",
         "timezone": cfg["timezone"],
         "forecast_days": 5,
@@ -96,7 +98,24 @@ def fetch_weather(cfg):
         "code": c["weather_code"],
         "is_day": bool(c.get("is_day", 1)),
         "days": days,
+        "hours": parse_hours(d.get("hourly") or {}),
     }
+
+
+def parse_hours(h):
+    """Open-Meteo stamps each rain value with the END of the hour it covers,
+    so the 3 PM value is the chance of rain between 2 and 3 PM. Shift it back
+    to the start of the hour, which is how people read a chart."""
+    out = []
+    for t, pop, amt, code in zip(h.get("time", []),
+                                 h.get("precipitation_probability", []),
+                                 h.get("precipitation", []),
+                                 h.get("weather_code", [])):
+        if pop is None:
+            continue
+        out.append({"start": dt.datetime.fromisoformat(t) - dt.timedelta(hours=1),
+                    "pop": pop, "amount": amt or 0, "code": code})
+    return out
 
 
 def fetch_alert(cfg):
@@ -116,8 +135,10 @@ def fetch_alert(cfg):
     return feats[0]["properties"]["event"] if feats else None
 
 
-def sample_data():
-    today = dt.date.today()
+def sample_data(now):
+    today = now.date()
+    start = now.replace(minute=0, second=0, microsecond=0, tzinfo=None)
+    pops = [5, 5, 10, 15, 30, 45, 65, 80, 90, 85, 70, 55, 35, 20, 10, 5, 5, 0, 0, 0, 5, 10, 10, 5]
     hilo = [(53, 40, 3), (62, 43, 0), (62, 46, 5), (59, 48, 0), (64, 48, 23)]
     codes = [45, 0, 3, 0, 3]
     return {
@@ -126,6 +147,9 @@ def sample_data():
         "days": [{"date": (today + dt.timedelta(days=i)).isoformat(),
                   "code": codes[i], "hi": h, "lo": l, "pop": p}
                  for i, (h, l, p) in enumerate(hilo)],
+        "hours": [{"start": start + dt.timedelta(hours=i), "pop": p,
+                   "amount": 0.08 if p >= 50 else 0, "code": 61 if p >= 50 else 3}
+                  for i, p in enumerate(pops)],
     }, "Cold Weather Advisory"
 
 
@@ -149,6 +173,55 @@ def wind_text(speed, direction, units):
         return "Calm"
     dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
     return "Wind %s %d %s" % (dirs[int((direction + 22.5) // 45) % 8], round(speed), unit)
+
+
+SNOW_CODES = (71, 73, 75, 77, 85, 86)
+HOURS_SHOWN = 24
+LIKELY, POSSIBLE = 50, 30           # % chance: "likely" and "possible"
+
+
+def next_hours(hours, now):
+    start = now.replace(minute=0, second=0, microsecond=0, tzinfo=None)
+    return [h for h in hours if h["start"] >= start][:HOURS_SHOWN]
+
+
+def hour_text(t):
+    return t.strftime("%-I %p")
+
+
+def rain_summary(hours):
+    """One plain sentence, e.g. 'Rain likely 2 PM to 7 PM'."""
+    if not hours:
+        return "Hourly forecast unavailable"
+    peak = max(h["pop"] for h in hours)
+    if peak < POSSIBLE:
+        return "No rain or snow expected"
+    limit, word = (LIKELY, "likely") if peak >= LIKELY else (POSSIBLE, "possible")
+    runs = []                       # [first, last] index of each wet stretch
+    for i, h in enumerate(hours):
+        if h["pop"] >= limit:
+            if runs and runs[-1][1] == i - 1:
+                runs[-1][1] = i
+            else:
+                runs.append([i, i])
+    wet = [h for a, b in runs for h in hours[a:b + 1]]
+    snow = [h["code"] in SNOW_CODES for h in wet]
+    kind = "Snow" if all(snow) else "Rain or snow" if any(snow) else "Rain"
+
+    def span(a, b):
+        begin = hour_text(hours[a]["start"])
+        end = hour_text(hours[b]["start"] + dt.timedelta(hours=1))
+        to_edge = b == len(hours) - 1
+        if a == 0:
+            return "all day and night" if to_edge else "now until " + end
+        return "from " + begin if to_edge else "%s to %s" % (begin, end)
+
+    text = "%s %s %s" % (kind, word, span(*runs[0]))
+    if len(runs) == 2:
+        text += ", then " + span(*runs[1])
+    elif len(runs) > 2:
+        text += ", then on and off"
+    return text
 
 
 # --------------------------------------------------------------------------
@@ -263,29 +336,29 @@ def render(cfg, wx, alert, now):
         d.line([mx, y, W - mx, y], fill=0, width=line_w)
 
     # --- header: location + date
-    y = int(40 * u)
+    y = int(28 * u)
     hline(y)
     f_head = font("Bold", 74 * u)
-    d.text((mx, y + 40 * u), cfg["location_name"], font=f_head, fill=0)
+    d.text((mx, y + 18 * u), cfg["location_name"], font=f_head, fill=0)
     date_s = now.strftime("%a, %b ") + str(now.day)
-    d.text((W - mx - text_w(d, date_s, f_head), y + 26 * u), date_s, font=f_head, fill=0)
-    y2 = int(y + 170 * u)
+    d.text((W - mx - text_w(d, date_s, f_head), y + 18 * u), date_s, font=f_head, fill=0)
+    y2 = int(y + 124 * u)
     hline(y2)
 
     # --- current conditions
-    f_big = font("Bold", 230 * u)
+    f_big = font("Bold", 190 * u)
     temp_s = "%d%s%s" % (round(wx["temp"]), deg, unit)
-    d.text((mx + 20 * u, y2 + 18 * u), temp_s, font=f_big, fill=0)
+    d.text((mx + 20 * u, y2 + 4 * u), temp_s, font=f_big, fill=0)
     f_sub = font("Regular", 34 * u)
     sub = "Feels %d%s  ·  %s  ·  Humidity %d%%" % (
         round(wx["feels"]), deg, wind_text(wx["wind"], wx["wind_dir"], cfg["units"]),
         round(wx["humidity"]))
-    y3 = int(y2 + 345 * u)
-    d.text((mx + 26 * u, y3 - 60 * u), sub, font=f_sub, fill=grey)
+    y3 = int(y2 + 288 * u)
+    d.text((mx + 26 * u, y3 - 62 * u), sub, font=f_sub, fill=grey)
     hline(y3)
 
     # right side: alert if any, otherwise today's condition
-    icon_sz = int(190 * u)
+    icon_sz = int(170 * u)
     ix = int(W * 0.565)
     iy = int(y2 + (y3 - y2 - icon_sz) / 2)
     if alert:
@@ -304,36 +377,84 @@ def render(cfg, wx, alert, now):
     for i, ln in enumerate(lines):
         d.text((tx, ty + i * lh), ln, font=f_alert, fill=0)
 
+    # --- chance of rain, hour by hour
+    y4 = int(y3 + 300 * u)
+    draw_hourly(d, next_hours(wx.get("hours", []), now), mx, W - mx, y3, u,
+                metric=cfg["units"] != "fahrenheit")
+    hline(y4)
+
     # --- 5-day forecast
     days = wx["days"][:5]
     col_w = (W - 2 * mx) / len(days)
-    f_day = font("SemiBold", 40 * u)
-    f_hi = font("Bold", 62 * u)
-    f_lo = font("Medium", 44 * u)
-    f_pop = font("Regular", 30 * u)
-    top = y3 + 40 * u
-    fi = int(120 * u)
+    f_day = font("SemiBold", 36 * u)
+    f_hi = font("Bold", 50 * u)
+    f_lo = font("Medium", 38 * u)
+    f_pop = font("Regular", 28 * u)
+    top = y4 + 14 * u
+    fi = int(100 * u)
     for i, day in enumerate(days):
         cx = mx + col_w * (i + 0.5)
         kind, _ = describe(day["code"])
         img.paste(draw_icon(kind, fi, 6 * u), (int(cx - fi / 2), int(top)))
         name = "Today" if i == 0 else dt.date.fromisoformat(day["date"]).strftime("%a")
-        rows = [(name, f_day, 0, 135), ("%d%s" % (round(day["hi"]), deg), f_hi, 0, 185),
-                ("%d%s" % (round(day["lo"]), deg), f_lo, grey, 265)]
+        d.text((cx - text_w(d, name, f_day) / 2, top + 100 * u), name, font=f_day, fill=0)
+        hi, lo = "%d%s" % (round(day["hi"]), deg), "%d%s" % (round(day["lo"]), deg)
+        gap = 14 * u
+        x = cx - (text_w(d, hi, f_hi) + gap + text_w(d, lo, f_lo)) / 2
+        base = top + 194 * u        # shared baseline for high and low
+        d.text((x, base), hi, font=f_hi, fill=0, anchor="ls")
+        d.text((x + text_w(d, hi, f_hi) + gap, base), lo, font=f_lo, fill=grey, anchor="ls")
         if day["pop"] >= 20:
-            rows.append(("%d%% rain" % day["pop"], f_pop, grey, 325))
-        for s, f, col, dy in rows:
-            d.text((cx - text_w(d, s, f) / 2 + (6 * u if deg in s else 0), top + dy * u),
-                   s, font=f, fill=col)
+            s = "%d%% %s" % (day["pop"], "snow" if day["code"] in SNOW_CODES else "rain")
+            d.text((cx - text_w(d, s, f_pop) / 2, top + 206 * u), s, font=f_pop, fill=grey)
 
     if cfg.get("show_updated_time"):
         f_up = font("Regular", 22 * u)
         s = "Updated " + now.strftime("%-I:%M %p")
-        d.text((W - mx - text_w(d, s, f_up), H - 38 * u), s, font=f_up, fill=150)
+        d.text((W - mx - text_w(d, s, f_up), H - 34 * u), s, font=f_up, fill=150)
 
     if cfg["landscape"] and cfg.get("rotate_degrees"):
         img = img.rotate(cfg["rotate_degrees"], expand=True)
     return img
+
+
+def draw_hourly(d, hours, x0, x1, top, u, metric=False):
+    """Sentence plus one bar per hour. Black bars: rain is more likely than not."""
+    f_title = font("SemiBold", 38 * u)
+    f_lab = font("Medium", 25 * u)
+    d.text((x0, top + 18 * u), rain_summary(hours), font=f_title, fill=0)
+    if not hours:
+        return
+    total = sum(h["amount"] for h in hours)
+    note = "Chance per hour"
+    if total >= (0.05 if not metric else 1):
+        note += "  ·  " + ("%.1f mm" if metric else "%.1f in") % total + " total"
+    if text_w(d, rain_summary(hours), f_title) + text_w(d, note, f_lab) + 40 * u < x1 - x0:
+        d.text((x1, top + 28 * u), note, font=f_lab, fill=90, anchor="ra")
+
+    axis_w = 82 * u                 # room for the 50% / 100% labels
+    left, base, full = x0 + axis_w, top + 252 * u, 146 * u
+    for pct in (50, 100):
+        gy = base - full * pct / 100
+        d.line([left, gy, x1, gy], fill=200, width=max(1, int(2 * u)))
+        d.text((left - 12 * u, gy), "%d%%" % pct, font=f_lab, fill=90, anchor="rm")
+
+    slot = (x1 - left) / HOURS_SHOWN
+    for i, h in enumerate(hours):
+        bx = left + slot * i
+        bh = full * h["pop"] / 100
+        if bh >= 1:
+            pad = 5 * u
+            d.rounded_rectangle([bx + pad, base - bh, bx + slot - pad, base],
+                                radius=min(5 * u, bh / 2),
+                                fill=0 if h["pop"] >= LIKELY else 150,
+                                corners=(True, True, False, False))
+        if i % 3 == 0:              # time label sits under the start of its hour
+            d.line([bx, base, bx, base + 8 * u], fill=0, width=max(1, int(2 * u)))
+            lab = "Now" if i == 0 else hour_text(h["start"])
+            d.text((bx, base + 10 * u), lab, font=f_lab, fill=0,
+                   anchor="la" if i == 0 else "ma")
+    d.line([left, base, x1, base], fill=0, width=max(2, int(2 * u)))
 
 
 def wrap(d, text, f, max_w):
@@ -364,7 +485,7 @@ def main():
     now = dt.datetime.now(ZoneInfo(cfg["timezone"]))
 
     if a.sample:
-        wx, alert = sample_data()
+        wx, alert = sample_data(now)
     else:
         wx, alert = fetch_weather(cfg), fetch_alert(cfg)
 
