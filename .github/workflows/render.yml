@@ -1,3 +1,5 @@
+# Draws dashboard.png and publishes it. cron-job.org starts this every few minutes through
+# workflow_dispatch; GitHub's own schedule below is only a backup, because it skips most runs.
 name: Render Kindle dashboard
 on:
   workflow_dispatch:
@@ -20,11 +22,17 @@ jobs:
           python-version: "3.12"
       - run: pip install -r server/requirements.txt
       - run: python server/render.py --out dashboard.png
+        env:
+          # Free MTA Bus Time key for live bus arrivals. Without it, scheduled times are shown.
+          MTA_BUS_KEY: ${{ secrets.MTA_BUS_KEY }}
       - name: Publish image
+        # Replaces the previous picture's commit, so the history doesn't grow with every update.
+        # --force-with-lease refuses to push if someone else changed the branch in the meantime.
         run: |
           git config user.name "dashboard-bot"
           git config user.email "dashboard-bot@users.noreply.github.com"
           git add dashboard.png
+          [ ! -f server/bus_times.json ] || git add server/bus_times.json
           git diff --cached --quiet && exit 0
           if [ "$(git log -1 --format=%an)" = "dashboard-bot" ]; then
             git commit --amend --reset-author -m "Update dashboard"
