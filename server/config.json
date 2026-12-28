@@ -12,8 +12,9 @@
   "show_updated_time": true,
   "morning_view": {
     "enabled": true,
-    "start_hour": 6,
-    "end_hour": 10,
+    "weekdays_only": false,
+    "start_hour": 0,
+    "end_hour": 24,
     "subway_lines": [
       "1",
       "2",

@@ -1,7 +1,7 @@
 """
 Morning "before you leave" screen: umbrella and coat advice, subway status,
-live or scheduled bus times and air quality. render.py shows it on the days and hours
-set under "morning_view" in config.json.
+live or scheduled bus times, a rain chart and a 5-day forecast. render.py shows it
+during the hours set under "morning_view" in config.json (all day unless changed).
 
 Every source except the weather is optional: if one fails, its part of the
 screen says so and the rest is still drawn.
@@ -21,8 +21,8 @@ import zipfile
 
 from PIL import Image, ImageDraw
 
-from render import (LIKELY, POSSIBLE, SNOW_CODES, UA, describe, draw_icon, font,
-                    http_json, next_hours, rain_summary, text_w, wind_text)
+from render import (HOURS_SHOWN, LIKELY, POSSIBLE, SNOW_CODES, UA, describe, draw_icon, font,
+                    hour_text, http_json, next_hours, rain_summary, text_w, wind_text)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TIMES_FILE = os.path.join(HERE, "bus_times.json")
@@ -31,14 +31,15 @@ BUS_GTFS = "https://rrgtfsfeeds.s3.amazonaws.com/gtfs_m.zip"           # Manhatt
 SUBWAY_GTFS = "https://rrgtfsfeeds.s3.amazonaws.com/gtfs_subway.zip"
 ALERTS = "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/camsys%2Fsubway-alerts.json"
 BUS_LIVE = "https://bustime-classic.mta.info/api/siri/stop-monitoring.json?"
-AIR = "https://air-quality-api.open-meteo.com/v1/air-quality?"
 
 GOOD, NOT_RUNNING, UNKNOWN = "Good service", "Not running", "Status unavailable"
 
 
 def is_morning(cfg, now):
     m = cfg["morning_view"]
-    return bool(m["enabled"]) and now.weekday() < 5 and m["start_hour"] <= now.hour < m["end_hour"]
+    if not m["enabled"] or (m["weekdays_only"] and now.weekday() >= 5):
+        return False
+    return m["start_hour"] <= now.hour < m["end_hour"]
 
 
 def attempt(what, fn, *args):
@@ -142,22 +143,33 @@ def timetable(m, today):
     return new or old
 
 
+def times_on(tt, day):
+    """(bus times as datetimes, is_exact) for one service day. The MTA writes
+    buses after midnight as 24:06 and so on. If that day's timetable is not
+    published yet, use the most common recent one for this kind of day."""
+    days = tt["days"]
+    exact = day.isoformat() in days
+    times = days.get(day.isoformat())
+    if not exact:
+        same = [tuple(t) for d, t in days.items()
+                if (dt.date.fromisoformat(d).weekday() < 5) == (day.weekday() < 5)]
+        times = collections.Counter(same).most_common(1)[0][0] if same else []
+    midnight = dt.datetime.combine(day, dt.time())
+    return [midnight + dt.timedelta(hours=int(t[:2]), minutes=int(t[3:])) for t in times], exact
+
+
 def next_buses(tt, now):
-    """(times, is_exact). If the MTA has not published today's timetable yet,
-    use the most common recent one for this kind of day."""
+    """(next four times, is_exact), including late buses that belong to
+    yesterday's timetable and, late at night, tomorrow's first ones."""
     if not tt:
         return [], True
-    today, days = now.date(), tt["days"]
-    exact = today.isoformat() in days
-    if exact:
-        times = days[today.isoformat()]
-    else:
-        same = [tuple(t) for d, t in days.items()
-                if (dt.date.fromisoformat(d).weekday() < 5) == (today.weekday() < 5)]
-        if not same:
-            return [], True
-        times = collections.Counter(same).most_common(1)[0][0]
-    return [t for t in times if t >= now.strftime("%H:%M")][:4], exact
+    now = now.replace(second=0, microsecond=0, tzinfo=None)
+    found = set()
+    for shift in (-1, 0, 1):
+        times, exact = times_on(tt, now.date() + dt.timedelta(days=shift))
+        found |= {(t, exact) for t in times if t >= now}
+    first = sorted(found)[:4]
+    return [t.strftime("%H:%M") for t, _ in first], all(e for _, e in first)
 
 
 # --------------------------------------------------------------------------
@@ -201,8 +213,6 @@ def merge_buses(live, tt, now):
     clearly later than the last live bus, so the same bus isn't listed twice."""
     live = live or []
     after = live[-1] + dt.timedelta(minutes=6) if live else now
-    if after.date() != now.date():
-        return [(t.strftime("%H:%M"), True) for t in live[:4]], True
     planned, exact = next_buses(tt, after)
     rows = [(t.strftime("%H:%M"), True) for t in live] + [(t, False) for t in planned]
     return rows[:4], exact
@@ -237,8 +247,8 @@ def english(text):
     return re.sub(r"\s+", " ", re.sub(r"\[(\w+)\]", r"\1", text)).strip()
 
 
-CAUSE = re.compile(r"\b(?:because of|due to|while we (?:address|investigate|fix|respond to|remove)|"
-                   r"after we (?:addressed|fixed|removed))\s+(?:an?\s+)?([^.]+)", re.I)
+CAUSE = re.compile(r"\b(?:because of|due to|(?:while|after) (?:we(?: we)?(?:'re|\u2019re)?|crews|the NYPD|NYPD|EMS|FDNY)"
+                   r"(?: are| were)? \w+(?: (?:to|for|on|with))?)\s+(?:an?\s+|the\s+)?([^.]+)", re.I)
 
 
 def short_reason(header):
@@ -286,14 +296,28 @@ def hour12(t):
     return "%d:%02d" % ((h - 1) % 12 + 1, m)
 
 
+def advice_period(now):
+    """(start, end, day name) the advice covers: from now, or 6 AM if that is later,
+    up to 9 PM. After 9 PM it is about tomorrow."""
+    hour = now.replace(minute=0, second=0, microsecond=0, tzinfo=None)
+    day, name = hour.replace(hour=0), "today"
+    if hour.hour >= 21:
+        day, name = day + dt.timedelta(days=1), "tomorrow"
+    return max(hour, day + dt.timedelta(hours=6)), day + dt.timedelta(hours=21), name
+
+
 def umbrella_advice(wx, now):
-    """(icon, headline, detail) for the rest of the day, up to 9 PM."""
-    hours = [h for h in next_hours(wx["hours"], now)
-             if h["start"].date() == now.date() and h["start"].hour < 21]
+    """(icon, headline, detail) for the period above."""
+    start, end, day = advice_period(now)
+    hours = [h for h in next_hours(wx["hours"], now) if start <= h["start"] < end]
     if not hours:
         return describe(wx["code"])[0], "Check the sky", "Rain forecast unavailable"
     peak = max(h["pop"] for h in hours)
     detail = rain_summary(hours).replace("all day and night", "all day")
+    if start > now.replace(tzinfo=None):     # these hours haven't begun yet
+        detail = detail.replace("now until", "until")
+    if day == "tomorrow" and ", then" not in detail:    # a long line has no room
+        detail += " tomorrow"
     if peak < POSSIBLE:
         kind = describe(wx["code"])[0]
         return "cloud" if kind in ("rain", "snow", "storm") else kind, "No umbrella needed", detail
@@ -305,32 +329,16 @@ def umbrella_advice(wx, now):
 
 
 def coat_advice(wx, now):
-    feels = [f for t, f in wx.get("feels_hours", [])
-             if t.date() == now.date() and now.hour <= t.hour < 21] or [wx["feels"]]
+    start, end, day = advice_period(now)
+    feels = [f for t, f in wx.get("feels_hours", []) if start <= t < end]
+    if not feels:                            # no hourly forecast: go by right now
+        feels, day = [wx["feels"]], "now"
     lo, hi = min(feels), max(feels)
     f = lo if wx.get("fahrenheit", True) else lo * 9 / 5 + 32
     word = next((w for limit, w in ((20, "Bundle up"), (38, "Wear a warm coat"), (52, "Wear a coat"),
                                     (64, "Bring a light jacket")) if f < limit), "No coat needed")
     a, b = round(lo), round(hi)
-    return word, "Feels like %d° today" % a if a == b else "Feels like %d° to %d° today" % (a, b)
-
-
-def air_words(aqi):
-    for top, word, note in ((50, "Good", "Fine for a walk or run"),
-                            (100, "Moderate", "Fine for most people"),
-                            (150, "Caution", "Sensitive people should take it easy"),
-                            (200, "Unhealthy", "Cut back on outdoor exercise"),
-                            (300, "Very unhealthy", "Stay indoors if you can")):
-        if aqi <= top:
-            return word, note
-    return "Hazardous", "Stay indoors"
-
-
-def fetch_air(cfg):
-    q = {"latitude": cfg["latitude"], "longitude": cfg["longitude"],
-         "current": "us_aqi", "timezone": cfg["timezone"]}
-    v = http_json(AIR + urllib.parse.urlencode(q))["current"]["us_aqi"]
-    return None if v is None else round(v)
+    return word, "Feels like %d° %s" % (a, day) if a == b else "Feels like %d° to %d° %s" % (a, b, day)
 
 
 def gather(cfg, now):
@@ -343,7 +351,7 @@ def gather(cfg, now):
     for l in (tt or {}).get("not_running", {}).get(now.date().isoformat(), []):
         if l in status:
             status[l] = (NOT_RUNNING, "Holiday schedule" if now.weekday() < 5 else "Weekdays only")
-    return {"timetable": tt, "live": attempt("live buses", fetch_live, m, now), "subway": status, "air": attempt("air quality", fetch_air, cfg)}
+    return {"timetable": tt, "live": attempt("live buses", fetch_live, m, now), "subway": status}
 
 
 def sample_extras(cfg):
@@ -355,7 +363,7 @@ def sample_extras(cfg):
     day = dt.date.today()
     days = {(day + dt.timedelta(days=i)).isoformat(): every for i in range(-7, 8)}
     return {"timetable": {"stop_name": "Amsterdam Av & W 89 St", "days": days},
-            "subway": status, "air": 42}
+            "subway": status}
 
 
 # --------------------------------------------------------------------------
@@ -403,99 +411,129 @@ def render_morning(cfg, wx, alert, extras, now):
     def rule(y):
         d.line([MX * u, y * u, R * u, y * u], fill=0, width=max(2, int(2 * u)))
 
-    rule(28)
-    T(MX, 118, "Before you leave", "Bold", 74)
-    T(R, 118, now.strftime("%a, %b ") + str(now.day), "Bold", 74, a="rs")
-    rule(152)
+    rule(20)
+    T(MX, 79, "Before you leave", "Bold", 56)
+    T(R, 79, now.strftime("%a, %b ") + str(now.day), "Bold", 56, a="rs")
+    rule(98)
 
     # weather, and what to take
     unit = "F" if cfg["units"] == "fahrenheit" else "C"
-    T(MX + 16, 346, "%d°%s" % (round(wx["temp"]), unit), "Bold", 190, max_w=510)
-    T(MX + 22, 410, "Feels %d°  ·  %s" % (round(wx["feels"]), wind_text(
-        wx["wind"], wx["wind_dir"], cfg["units"])), "Regular", 34, GREY, max_w=520)
+    T(MX + 8, 258, "%d°%s" % (round(wx["temp"]), unit), "Bold", 170, max_w=510)
+    T(MX + 14, 307, "Feels %d°  ·  %s" % (round(wx["feels"]), wind_text(
+        wx["wind"], wx["wind_dir"], cfg["units"])), "Regular", 32, GREY, max_w=520)
     icon, head, detail = umbrella_advice(wx, now)
     if icon == "sun" and not wx["is_day"]:
         icon = "moon"
-    size = int(190 * u)
+    size = int(170 * u)
     img.paste(draw_umbrella(size) if icon == "umbrella" else draw_icon(icon, size, 7 * u),
-              (int(590 * u), int(200 * u)))
+              (int(600 * u), int(124 * u)))
     x = 826
-    T(x, 232, head, "Bold", 52, max_w=R - x)
-    T(x, 278, detail, "Regular", 34, GREY, max_w=R - x)
+    T(x, 153, head, "Bold", 48, max_w=R - x)
+    T(x, 195, detail, "Regular", 32, GREY, max_w=R - x)
     head, detail = coat_advice(wx, now)
-    T(x, 358, head, "Bold", 52, max_w=R - x)
+    T(x, 263, head, "Bold", 48, max_w=R - x)
     if alert:                                # weather warnings matter more than the range
-        T(x, 404, alert, "Bold", 34, max_w=R - x)
+        T(x, 306, alert, "Bold", 32, max_w=R - x)
     else:
-        T(x, 404, detail, "Regular", 34, GREY, max_w=R - x)
-    rule(440)
+        T(x, 306, detail, "Regular", 32, GREY, max_w=R - x)
+    rule(328)
+
+    # chance of rain, hour by hour: black bars mean more likely than not
+    hours = next_hours(wx["hours"], now)
+    wet = [h["code"] in SNOW_CODES for h in hours if h["pop"] >= POSSIBLE]
+    kind = "snow" if wet and all(wet) else "rain or snow" if any(wet) else "rain"
+    T(MX, 364, "Chance of %s" % kind, "SemiBold", 30)
+    total = sum(h["amount"] for h in hours)
+    imperial = cfg["units"] == "fahrenheit"
+    if kind == "rain" and total >= (0.05 if imperial else 1):   # snow totals are melted water
+        T(R, 364, ("%.1f in" if imperial else "%.1f mm") % total + " total", "Regular", 26, GREY, "rs")
+    left, base, full = MX + 80, 488, 100
+    for pct in (50, 100):
+        gy = base - full * pct / 100
+        d.line([left * u, gy * u, R * u, gy * u], fill=200, width=max(1, int(2 * u)))
+        T(left - 12, gy, "%d%%" % pct, "Medium", 24, GREY, "rm")
+    slot = (R - left) / HOURS_SHOWN
+    for i, h in enumerate(hours):
+        bx, bh = left + slot * i, full * h["pop"] / 100
+        if bh >= 1:
+            d.rectangle([(bx + 5) * u, (base - bh) * u, (bx + slot - 5) * u, base * u],
+                        fill=0 if h["pop"] >= LIKELY else 150)
+        if i % 3 == 0:                       # the label sits under the start of its hour
+            d.line([bx * u, base * u, bx * u, (base + 7) * u], fill=0, width=max(1, int(2 * u)))
+            T(bx, base + 30, "Now" if i == 0 else hour_text(h["start"]), "Medium", 25, 0,
+              "ls" if i == 0 else "ms")
+    d.line([left * u, base * u, R * u, base * u], fill=0, width=max(2, int(2 * u)))
+    rule(532)
 
     # subway, left column
-    T(MX, 496, "Subway downtown", "SemiBold", 38)
+    T(MX, 576, "Subway downtown", "SemiBold", 38)
     lines = cfg["morning_view"]["subway_lines"][:4]
     for i, line in enumerate(lines):
         status, detail = extras["subway"][line]
-        cy, off = 556 + i * 80, status in (NOT_RUNNING, UNKNOWN)
-        d.ellipse([MX * u, (cy - 32) * u, (MX + 64) * u, (cy + 32) * u],
+        cy, off = 624 + i * 65, status in (NOT_RUNNING, UNKNOWN)
+        d.ellipse([(MX + 2) * u, (cy - 28) * u, (MX + 58) * u, (cy + 28) * u],
                   fill=255 if off else 0, outline=0, width=max(2, int(3 * u)))
-        T(MX + 32, cy, line, "Bold", 40, 0 if off else 255, "mm")
-        tx, room = MX + 88, 776 - (MX + 88)
+        T(MX + 30, cy, line, "Bold", 36, 0 if off else 255, "mm")
+        tx, room = MX + 78, 776 - (MX + 78)
         weight = "Medium" if status in (GOOD, UNKNOWN) else "Bold"
-        sw = width(status, weight, 38)
-        if not detail or sw + 18 + width(detail, "Regular", 32) <= room:
-            T(tx, cy, status, weight, 38, 0, "lm", room)
+        sw = width(status, weight, 36)
+        if not detail or sw + 18 + width(detail, "Regular", 30) <= room:
+            T(tx, cy, status, weight, 36, 0, "lm", room)
             if detail:
-                T(tx + sw + 18, cy + 2, detail, "Regular", 32, GREY, "lm")
+                T(tx + sw + 18, cy + 2, detail, "Regular", 30, GREY, "lm")
         else:                                # long explanation: put it underneath
-            T(tx, cy - 16, status, weight, 36, 0, "lm", room)
-            T(tx, cy + 20, detail, "Regular", 27, GREY, "lm", room)
+            T(tx, cy - 14, status, weight, 33, 0, "lm", room)
+            T(tx, cy + 17, detail, "Regular", 26, GREY, "lm", room)
 
     # bus, right column
-    d.line([(x - 40) * u, 462 * u, (x - 40) * u, 836 * u], fill=170, width=max(1, int(2 * u)))
-    T(x, 496, "%s bus uptown" % cfg["morning_view"]["bus_route"], "SemiBold", 38)
+    d.line([(x - 40) * u, 552 * u, (x - 40) * u, 848 * u], fill=170, width=max(1, int(2 * u)))
+    T(x, 576, "%s bus uptown" % cfg["morning_view"]["bus_route"], "SemiBold", 38)
     tt = extras["timetable"]
     buses, exact = merge_buses(extras.get("live"), tt, now)
     if tt:
-        T(x, 540, tt["stop_name"], "Regular", 32, GREY, max_w=R - x)
+        T(x, 616, tt["stop_name"], "Regular", 30, GREY, max_w=R - x)
     if buses:
         is_live = buses[0][1]
         if is_live:
             label = "Live arrival" + ("" if all(b[1] for b in buses) else "  ·  grey is scheduled")
         else:
             label = "Next scheduled bus" if exact else "Usual time, today's not published"
-        T(x, 660, hour12(buses[0][0]), "Bold", 116)
-        T(x, 712, label, "Regular", 32, GREY, max_w=R - x)
+        T(x, 718, hour12(buses[0][0]), "Bold", 104)
+        T(x, 764, label, "Regular", 30, GREY, max_w=R - x)
         if buses[1:]:
-            T(x, 800, "then", "Regular", 38, GREY)
-            bx = x + 96
+            T(x, 834, "then", "Regular", 36, GREY)
+            bx, gap = x + 96, 34
+            total = sum(width(hour12(t), "Bold", 52) for t, _ in buses[1:])
+            if len(buses) > 2:
+                gap = min(gap, (R - bx - total) / (len(buses) - 2))
             for t, live in buses[1:]:
                 grey = is_live and not live
-                T(bx, 800, hour12(t), "Medium" if grey else "Bold", 52, 110 if grey else 0)
-                bx += width(hour12(t), "Bold", 52) + 34
+                T(bx, 834, hour12(t), "Medium" if grey else "Bold", 52, 110 if grey else 0)
+                bx += width(hour12(t), "Bold", 52) + gap
     else:
-        T(x, 640, "No more buses today" if tt and exact and tt["days"] else "Times unavailable",
+        T(x, 720, "Times unavailable",
           "SemiBold", 44, max_w=R - x)
-    rule(860)
+    rule(868)
 
-    # air quality
-    T(MX, 912, "Air quality", "SemiBold", 38)
-    aqi = extras["air"]
-    if aqi is None:
-        T(MX, 990, "Unavailable right now", "SemiBold", 44)
-    else:
-        word, note = air_words(aqi)
-        T(MX, 1000, str(aqi), "Bold", 84)
-        T(MX + width(str(aqi), "Bold", 84) + 24, 1000, word, "Bold", 46)
-        x0, y = 590, 912
-        seg = (R - x0) / 4                   # four equal bands of 50 points
-        for i, name in enumerate(("Good", "Moderate", "Caution", "Unhealthy")):
-            a = x0 + i * seg
-            d.rectangle([a * u, y * u, (a + seg - 6) * u, (y + 22) * u], fill=(215, 165, 105, 40)[i])
-            T(a, y + 56, name, "Regular", 27, GREY)
-        px = x0 + min(aqi, 200) / 50 * seg
-        d.polygon([(px * u, (y - 4) * u), ((px - 15) * u, (y - 28) * u),
-                   ((px + 15) * u, (y - 28) * u)], fill=0)
-        T(x0, 1018, note, "Medium", 32)
+    # today and the next 4 days
+    days = wx["days"][:5]
+    col, isz = (R - MX) / 5, 88
+    for k, day in enumerate(days):
+        hi, lo = "%d°" % round(day["hi"]), "%d°" % round(day["lo"])
+        f = min(1, (col - isz - 40) / (width(hi, "Bold", 46) + 10 + width(lo, "Medium", 35)))
+        big, small = 46 * f, 35 * f          # three-digit temperatures need a little less
+        wh = width(hi, "Bold", big)
+        cx = MX + col * k + (col - isz - 14 - wh - 10 - width(lo, "Medium", small)) / 2
+        img.paste(draw_icon(describe(day["code"])[0], int(isz * u), 5 * u),
+                  (int(cx * u), int(900 * u)))
+        tx = cx + isz + 14
+        name = "Today" if k == 0 else dt.date.fromisoformat(day["date"]).strftime("%a")
+        T(tx, 912, name, "SemiBold", 36)
+        T(tx, 961, hi, "Bold", big)
+        T(tx + wh + 10, 961, lo, "Medium", small, GREY)
+        if day["pop"] >= 20:
+            T(tx, 1000, "%d%% %s" % (day["pop"], "snow" if day["code"] in SNOW_CODES else "rain"),
+              "Regular", 28, GREY)
     if cfg.get("show_updated_time"):
         T(R, 1052, "Updated " + now.strftime("%-I:%M %p"), "Regular", 22, 130, "rs")
 

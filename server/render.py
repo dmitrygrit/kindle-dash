@@ -47,12 +47,13 @@ DEFAULT_CONFIG = {
     "rotate_degrees": 90,           # try 270 if it shows upside down
     "nws_alerts": True,             # US only; set False elsewhere
     "show_updated_time": True,
-    # "Before you leave" screen (morning.py), shown Monday to Friday from
-    # start_hour up to end_hour. The rest of the time shows the weather.
+    # "Before you leave" screen (morning.py), shown from start_hour up
+    # to end_hour. Any other time shows the weather screen with the rain chart.
     "morning_view": {
         "enabled": True,
-        "start_hour": 6,
-        "end_hour": 10,
+        "weekdays_only": False,
+        "start_hour": 0,
+        "end_hour": 24,
         "subway_lines": ["1", "2", "3", "B"],
         "bus_route": "M11",
         "bus_stop_id": "404320",    # 6-digit code on the bus stop sign
@@ -335,7 +336,26 @@ def draw_icon(kind, size, stroke):
 # Layout (mirrors the reference photo)
 # --------------------------------------------------------------------------
 
-def render(cfg, wx, alert, now):
+def what_to_take(wx, now, size):
+    """(icon image, headlines, detail): umbrella and coat advice from morning.py,
+    or just the current conditions if the advice can't be worked out."""
+    try:
+        import morning
+        icon, umbrella, _ = morning.umbrella_advice(wx, now)
+        coat, detail = morning.coat_advice(wx, now)
+        if icon == "umbrella":
+            return morning.draw_umbrella(size), [umbrella, coat], detail
+        lines = [umbrella, coat]
+    except Exception as e:
+        print("clothing advice failed:", repr(e), file=sys.stderr)
+        icon, label = describe(wx["code"])
+        lines, detail = [label], ""
+    if icon == "sun" and not wx["is_day"]:
+        icon = "moon"
+    return draw_icon(icon, size, 6 * size / 170), lines, detail
+
+
+def render(cfg, wx, now):
     pw, ph = cfg["screen_width"], cfg["screen_height"]
     W, H = (ph, pw) if cfg["landscape"] else (pw, ph)
     u = W / 1448.0                     # scale unit, tuned on a 1448-wide canvas
@@ -372,25 +392,31 @@ def render(cfg, wx, alert, now):
     d.text((mx + 26 * u, y3 - 62 * u), sub, font=f_sub, fill=grey)
     hline(y3)
 
-    # right side: alert if any, otherwise today's condition
+    # right side: what to take and wear
     icon_sz = int(170 * u)
-    ix = int(W * 0.565)
+    ix = int(W * 0.575)
     iy = int(y2 + (y3 - y2 - icon_sz) / 2)
-    if alert:
-        img.paste(draw_icon("warning", icon_sz, 9 * u), (ix, iy))
-        label = alert
-    else:
-        kind, label = describe(wx["code"])
-        if kind == "sun" and not wx["is_day"]:
-            kind, label = "moon", "Clear Night"
-        img.paste(draw_icon(kind, icon_sz, 6 * u), (ix, iy))
-    f_alert = font("SemiBold", 46 * u)
-    tx = ix + icon_sz + 40 * u
-    lines = wrap(d, label, f_alert, W - mx - tx)
-    lh = 56 * u
-    ty = iy + icon_sz / 2 - lh * len(lines) / 2
+    icon, lines, detail = what_to_take(wx, now, icon_sz)
+    img.paste(icon, (ix, iy))
+    tx = ix + icon_sz + 18 * u
+    room = W - mx - tx
+
+    def fitted(weight, size, texts):
+        """The largest font, up to size, at which every text fits the column."""
+        f = font(weight, size * u)
+        while size > 20 and max(text_w(d, t, f) for t in texts) > room:
+            size -= 1
+            f = font(weight, size * u)
+        return f
+
+    f_take, f_detail = fitted("Bold", 50, lines), fitted("Regular", 32, [detail])
+    lh = 62 * u
+    mid = (y2 + y3) / 2
+    ty = mid - (lh * len(lines) + (46 * u if detail else 0)) / 2 + lh / 2
     for i, ln in enumerate(lines):
-        d.text((tx, ty + i * lh), ln, font=f_alert, fill=0)
+        d.text((tx, ty + i * lh), ln, font=f_take, fill=0, anchor="lm")
+    if detail:
+        d.text((tx, ty + len(lines) * lh - 6 * u), detail, font=f_detail, fill=grey, anchor="lm")
 
     # --- chance of rain, hour by hour
     y4 = int(y3 + 300 * u)
@@ -472,20 +498,6 @@ def draw_hourly(d, hours, x0, x1, top, u, metric=False):
     d.line([left, base, x1, base], fill=0, width=max(2, int(2 * u)))
 
 
-def wrap(d, text, f, max_w):
-    words, lines, cur = text.split(), [], ""
-    for w_ in words:
-        t = (cur + " " + w_).strip()
-        if text_w(d, t, f) <= max_w or not cur:
-            cur = t
-        else:
-            lines.append(cur)
-            cur = w_
-    if cur:
-        lines.append(cur)
-    return lines[:3]
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
@@ -507,7 +519,7 @@ def main():
     if a.sample:
         wx, alert = sample_data(now)
     else:
-        wx, alert = fetch_weather(cfg), fetch_alert(cfg)
+        wx, alert = fetch_weather(cfg), None
 
     img = None
     if a.view != "weather":
@@ -515,11 +527,13 @@ def main():
             import morning
             if a.view == "morning" or morning.is_morning(cfg, now):
                 extras = morning.sample_extras(cfg) if a.sample else morning.gather(cfg, now)
+                if not a.sample:
+                    alert = fetch_alert(cfg)
                 img = morning.render_morning(cfg, wx, alert, extras, now)
         except Exception as e:
             print("morning screen failed, showing weather:", repr(e), file=sys.stderr)
     if img is None:
-        img = render(cfg, wx, alert, now)
+        img = render(cfg, wx, now)
     tmp = a.out + ".tmp.png"
     img.save(tmp, optimize=True)
     os.replace(tmp, a.out)   # atomic, so the Kindle never fetches a half-written file
